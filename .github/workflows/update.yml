@@ -18,6 +18,8 @@ jobs:
   refresh-and-publish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      BCCH_TOKEN: ${{ secrets.BCCH_TOKEN }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -36,6 +38,10 @@ jobs:
           path: |
             history/marketcap.json
             history/embi_daily.json
+            history/embi_news.json
+            history/argentina_panel.json
+            history/argentina_news.json
+            history/argentina_fx.json
           key: market-data-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             market-data-${{ runner.os }}-${{ github.ref_name }}-
@@ -62,3 +68,5 @@ jobs:
       - name: Publicar en GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+

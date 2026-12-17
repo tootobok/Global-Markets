@@ -1,0 +1,64 @@
+TABLERO DE MERCADOS — CAMBIOS Y PUESTA EN MARCHA
+Actualizado: 17/12/2026
+
+ARCHIVOS
+- index.html: tablero, nuevos gráficos interactivos y selector Español/English.
+- fetch_data.py: actualizador de precios, historia FX, tasas e indicadores de Argentina.
+- requirements.txt: dependencias de Python.
+- .github/workflows/update.yml: publicación en GitHub Pages cada 5 minutos.
+
+1) REEMPLAZAR LOS ARCHIVOS EN TU PC
+1. Cerrá la pestaña del tablero y guardá una copia de la carpeta actual.
+2. Extraé el ZIP nuevo dentro de C:\Users\Toto CAI\OneDrive\Desktop\Global Markets\tablero-mercados y aceptá reemplazar index.html, fetch_data.py y requirements.txt.
+3. Verificá que también exista .github\workflows\update.yml. Conservá la ruta y las carpetas history/config existentes.
+4. Abrí CMD o PowerShell en la carpeta tablero-mercados. Podés escribir cmd en la barra de dirección del Explorador y presionar Enter.
+5. Instalá/actualizá los paquetes:
+   py -m pip install --upgrade -r requirements.txt
+6. Generá los datos iniciales:
+   py fetch_data.py
+   La primera actualización puede tardar varios minutos. El archivo data.json se debe crear junto a index.html.
+7. Iniciá el servidor local:
+   py -m http.server 8000
+8. Abrí http://localhost:8000/ en el navegador. No agregues una barra invertida después de 8000.
+
+2) ACTUALIZAR EL TABLERO LOCAL AUTOMÁTICAMENTE
+El botón “Auto · 5 min” vuelve a leer data.json, pero el servidor web por sí solo no ejecuta fetch_data.py. Para generar precios nuevos en esta copia local:
+1. Abrí “Programador de tareas” de Windows y elegí “Crear tarea básica”.
+2. Nombre: “Actualizar tablero de mercados”. Elegí una frecuencia diaria y completá la hora inicial.
+3. En “Acción”, elegí “Iniciar un programa”. En la terminal ejecutá where.exe py y copiá la ruta completa que devuelve en “Programa o script”. En “Agregar argumentos” ingresá fetch_data.py. En “Iniciar en” pegá la carpeta del tablero, sin comillas.
+4. Terminá la tarea, abrí sus propiedades, pestaña “Desencadenadores”, editá el desencadenador y activá “Repetir la tarea cada: 5 minutos” con duración “Indefinidamente”.
+5. En “Configuración”, permití ejecutar la tarea bajo demanda y elegí reintentar si falla.
+6. Hacé clic derecho en la tarea y seleccioná “Ejecutar”. Revisá que data.json tenga una hora nueva. Dejá el servidor abierto para ver la página.
+
+3) ACTUALIZAR EL REPOSITORIO Y PUBLICAR EN GITHUB PAGES
+Repositorio: https://github.com/tootobok/Global-Markets
+Tablero publicado: https://tootobok.github.io/Global-Markets/
+1. Si ya tenés una copia clonada del repositorio, abrí una terminal en esa carpeta y ejecutá `git pull origin main`. Si no, descargá el ZIP desde el botón “Code” de GitHub y extraelo en una carpeta nueva.
+2. Copiá/reemplazá `index.html`, `fetch_data.py` y `requirements.txt` en la carpeta raíz. Copiá también `.github\workflows\update.yml` conservando esa ruta y las carpetas `history`/`config` si existen.
+3. En la terminal abierta en la carpeta del repositorio, ejecutá:
+   git status
+   git add index.html fetch_data.py requirements.txt .github/workflows/update.yml
+   git commit -m "Mejorar panel de Argentina y gráficos"
+   git push origin main
+   Si GitHub rechaza el push a `main`, creá una rama y un Pull Request, y fusioná el PR cuando esté revisado.
+4. En GitHub, abrí Actions y seleccioná “Actualizar tablero cada 5 minutos”. Ejecutá “Run workflow” una vez para la carga inicial y esperá el tilde verde.
+5. En Settings > Pages, confirmá que la fuente sea “GitHub Actions”. Abrí la URL del tablero publicado.
+6. En Actions, revisá las ejecuciones posteriores. El cron del archivo está en */5 * * * *; GitHub admite ese intervalo, pero puede iniciar una ejecución con demora cuando hay mucha carga.
+
+QUÉ CAMBIA EN EL TABLERO
+- “Argentina · Macro” agrega reservas internacionales, tipo de cambio mayorista Com. A 3500, inflación mensual e interanual, BADLAR, TAMAR, CER, cauciones y titulares recientes de Reuters/Bloomberg cuando GDELT los indexa. Cada serie muestra fecha, unidad y fuente.
+- BADLAR, TAMAR, CER, reservas, inflación y mayorista usan la API pública del BCRA. El CER es un índice de ajuste, no una tasa de interés.
+- Cauciones vienen de IOL vía ArgentinaDatos. El proveedor ofrece la curva del día, no una historia larga; el tablero empieza a almacenar un punto por día desde la primera actualización y va reemplazando el punto del día durante las actualizaciones.
+- “Dólares Argentina” incorpora un gráfico seleccionable de oficial, blue, MEP, CCL, mayorista, cripto y otras casas con historia desde 2020 cuando la fuente tenga cobertura. Usa cotización diaria vendedora y muestra el rango que realmente existe.
+- En EMBI LATAM podés alternar escala lineal/logarítmica. Al pasar el cursor sobre los puntos se ve país, fecha, nivel y unidad.
+- La vista resumida de EMBI, tasas y monedas ya no conecta países como si fueran fechas: EMBI y tasas son puntos de corte, y monedas usa barras de variación diaria. En LATAM FX y EMBI histórico hay zoom, selección de series y datos al pasar el cursor.
+- El botón English / Español traduce la interfaz. Los títulos de noticias se conservan en el idioma en que los publicó cada medio.
+- GitHub Pages publica el archivo estático. Su frecuencia de actualización de datos la define Actions; el selector Auto de la página sólo vuelve a cargar data.json.
+
+FUENTES Y LÍMITES
+- BCRA: series oficiales de tasas e indicadores y referencia mayorista. Sus datos se publican con el rezago indicado por el propio BCRA.
+- ArgentinaDatos/DolarApi: histórico diario de cotizaciones por casa. Es una fuente agregadora, no el proveedor oficial del BCRA para blue/MEP/CCL.
+- IOL vía ArgentinaDatos: cauciones del día, sin histórico previo provisto por ese endpoint.
+- GDELT indexa notas y enlaza a Reuters/Bloomberg si aparecen en la consulta; no copia artículos pagos ni inventa resúmenes.
+- El horario */5 * * * * es una programación objetivo; GitHub Actions puede retrasar el inicio unos minutos. No equivale a streaming ni garantiza una actualización exacta en cada minuto.
+

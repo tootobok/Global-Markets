@@ -1,18 +1,14 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Recolecta mercados en lote y escribe data.json (para GitHub Pages)."""
 import csv, html as html_lib, io, json, os, time, datetime as dt
 import logging
 import re
 import unicodedata
 import zipfile
+import urllib.request
 from urllib.parse import urljoin
-try:
-    import truststore
-    truststore.inject_into_ssl()
-except Exception:
-    # Si el paquete no está disponible o no puede integrarse, requests conserva
-    # su validación TLS normal; nunca se desactiva la verificación del certificado.
-    pass
+# pip-system-certs instala un .pth que hace que requests y urllib usen el
+# almacén de certificados del sistema. La validación HTTPS sigue activa.
 import pandas as pd, requests, yfinance as yf
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
@@ -39,6 +35,9 @@ EMBI_BCRD_URL = "https://cdn.bancentral.gov.do/documents/entorno-internacional/d
 EMBI_MONITOR_URL = "https://ncachanosky.github.io/argentina-economic-monitor/data/country_risk.csv"
 EMBI_CACHE = os.path.join(ROOT, "history", "embi_daily.json")
 EMBI_NEWS_CACHE = os.path.join(ROOT, "history", "embi_news.json")
+EMBI_NEWS_CACHE_VERSION = 2
+ARGENTINA_PANEL_CACHE = os.path.join(ROOT, "history", "argentina_panel.json")
+ARGENTINA_FX_CACHE = os.path.join(ROOT, "history", "argentina_fx.json")
 EMBI_COLUMN_ALIASES = {
     "Argentina": ("ARGENTINA",), "Bolivia": ("BOLIVIA",), "Brasil": ("BRASIL", "BRAZIL"),
     "Chile": ("CHILE",), "Colombia": ("COLOMBIA",), "Costa Rica": ("COSTA RICA", "COSTARICA"),
@@ -255,41 +254,60 @@ def daily_embi_news():
     articles = cache.get("data", {}) if isinstance(cache, dict) else {}
     if not isinstance(articles, dict):
         articles = {}
-    if cache.get("fetched_on") != today:
-        terms = ' (debt OR bonds OR sovereign OR "credit rating" OR inflation OR currency OR fiscal OR deuda OR bonos OR "riesgo país" OR inflación OR finanzas)'
-        names = {
-            "Brasil": '("Brazil" OR "Brasil")', "México": '("Mexico" OR "México")',
-            "Panamá": '("Panama" OR "Panamá")', "Perú": '("Peru" OR "Perú")',
-            "República Dominicana": '("Dominican Republic" OR "República Dominicana")',
-            "Costa Rica": '"Costa Rica"', "El Salvador": '"El Salvador"',
-        }
-        updated = dict(articles)
+    # Una sola consulta regional evita 17 llamadas seguidas, que terminaban en
+    # HTTP 429. La versión del caché fuerza una única actualización tras instalar
+    # esta corrección, incluso si la corrida anterior guardó respuestas fallidas.
+    if cache.get("fetched_on") != today or cache.get("version") != EMBI_NEWS_CACHE_VERSION:
         countries = list(LATAM)
-        for index, country in enumerate(countries):
-            query = names.get(country, f'"{country}"') + terms
-            try:
-                response = requests.get("https://api.gdeltproject.org/api/v2/doc/doc", headers=UA,
-                                        params={"query": query, "mode": "ArtList", "format": "json",
-                                                "timespan": "24h", "maxrecords": 5, "sort": "DateDesc"},
-                                        timeout=15)
-                response.raise_for_status()
-                payload = response.json()
-                candidates = payload.get("articles", []) if isinstance(payload, dict) else []
-                article = next((a for a in candidates if a.get("title") and a.get("url")), None)
-                if article:
-                    updated[country] = {"title": re.sub(r"\s+", " ", str(article["title"])).strip(),
-                                        "url": article["url"], "source": article.get("domain") or "GDELT",
-                                        "date": article.get("seendate"), "provider": "GDELT"}
-                else:
-                    updated[country] = None
-            except Exception as e:
-                log("EMBI news", country, e)
-                updated.setdefault(country, None)
-            if index < len(countries) - 1:
-                time.sleep(5.1)  # respeta el intervalo recomendado por la API pública
+        aliases = {
+            "Argentina": ("Argentina", "Argentine"), "Bolivia": ("Bolivia",),
+            "Brasil": ("Brazil", "Brasil"), "Chile": ("Chile",),
+            "Colombia": ("Colombia",), "Costa Rica": ("Costa Rica",),
+            "Ecuador": ("Ecuador",), "El Salvador": ("El Salvador",),
+            "Guatemala": ("Guatemala",), "Honduras": ("Honduras",),
+            "México": ("Mexico", "México"), "Panamá": ("Panama", "Panamá"),
+            "Paraguay": ("Paraguay",), "Perú": ("Peru", "Perú"),
+            "República Dominicana": ("Dominican Republic", "República Dominicana"),
+            "Uruguay": ("Uruguay",), "Venezuela": ("Venezuela",),
+        }
+        country_names = list(dict.fromkeys(name for names in aliases.values() for name in names))
+        query = "(" + " OR ".join(f'"{name}"' for name in country_names) + ") (debt OR bonds OR sovereign OR \"credit rating\" OR inflation OR currency OR fiscal OR deuda OR bonos OR \"riesgo país\" OR inflación OR finanzas)"
+        updated = {country: articles.get(country) for country in countries}
+        try:
+            response = requests.get("https://api.gdeltproject.org/api/v2/doc/doc", headers=UA,
+                                    params={"query": query, "mode": "ArtList", "format": "json",
+                                            "timespan": "24h", "maxrecords": 250, "sort": "DateDesc"},
+                                    timeout=25)
+            response.raise_for_status()
+            payload = response.json()
+            candidates = payload.get("articles", []) if isinstance(payload, dict) else []
+            updated = {country: None for country in countries}
+            for article in candidates:
+                title, link = article.get("title"), article.get("url")
+                if not title or not link:
+                    continue
+                title = re.sub(r"\s+", " ", str(title)).strip()
+                normalized_title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii").lower()
+                for country, names in aliases.items():
+                    if updated[country] is not None:
+                        continue
+                    if any(re.search(r"(?<![a-z0-9])" + re.escape(
+                            unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+                            ) + r"(?![a-z0-9])", normalized_title) for name in names):
+                        updated[country] = {"title": title, "url": link,
+                                            "source": article.get("domain") or "GDELT",
+                                            "date": article.get("seendate"), "provider": "GDELT"}
+        except requests.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status == 429:
+                log("EMBI news: GDELT aplicó límite de consultas (429); se reintentará mañana")
+            else:
+                log("EMBI news: GDELT no respondió; se reintentará mañana:", e)
+        except Exception as e:
+            log("EMBI news: GDELT no respondió; se reintentará mañana:", e)
         articles = updated
         os.makedirs(os.path.dirname(EMBI_NEWS_CACHE), exist_ok=True)
-        json.dump({"fetched_on": today, "data": articles},
+        json.dump({"version": EMBI_NEWS_CACHE_VERSION, "fetched_on": today, "data": articles},
                   open(EMBI_NEWS_CACHE, "w", encoding="utf-8"), ensure_ascii=False)
     return articles
 
@@ -337,7 +355,7 @@ def byma_cedears():
     body = {"excludeZeroPxAndQty": True, "T2": True, "T1": False, "T0": False, "Content-Type": "application/json"}
     for i in range(4):
         try:
-            r = requests.post(url, json=body, headers={**UA, "Content-Type": "application/json"}, timeout=40, verify=False)
+            r = requests.post(url, json=body, headers={**UA, "Content-Type": "application/json"}, timeout=40)
             r.raise_for_status()
             j = r.json()
             data = _byma_records(j)
@@ -572,11 +590,11 @@ RATE_SOURCE_URLS = {
     "Costa Rica": "https://www.bccr.fi.cr/",
     "Ecuador": "https://www.bce.fin.ec/",
     "El Salvador": "https://www.bcr.gob.sv/",
-    "Guatemala": f"https://banguat.gob.gt/page/comunicados-de-prensa-{NOW.year}",
-    "Honduras": "https://www.bch.hn/estadisticas-y-publicaciones-economicas/reportes-dinamicos/sector-monetario/tasa-de-polItica-monetaria",
+    "Guatemala": "https://banguat.gob.gt/pagina-noticias?field_categoria_destacado_value=Noticias+Recientes",
+    "Honduras": "https://www.bch.hn/estadisticos/AM/LIB%20TPM/Tasa%20de%20Pol%C3%ADtica%20Monetaria.pdf",
     "México": "https://www.banxico.org.mx/tipcamb/llenarTasasInteresAction.do",
     "Panamá": "https://www.superbancos.gob.pa/",
-    "Paraguay": "https://www.bcp.gov.py/",
+    "Paraguay": "https://www.bcp.gov.py/en/home?page_id=2671",
     "Perú": "https://estadisticas.bcrp.gob.pe/estadisticas/series/api/PD12301MD/json",
     "República Dominicana": "https://www.bancentral.gov.do/Home/PressRoom",
     "Uruguay": "https://www.bcu.gub.uy/Politica-Economica-y-Mercados/Paginas/Tasa-1-Dia.aspx",
@@ -589,7 +607,80 @@ HONDURAS_XLSX_FALLBACKS = [
     "https://www.bch.hn/estadisticos/AM/_layouts/15/download.aspx?SourceUrl=%2Festadisticos%2FAM%2FSeries%20Pblicas%2FTasa%20de%20Pol%C3%ADtica%20Monetaria.xlsx",
     "https://www.bch.hn/estadisticos/AM/_layouts/15/WopiFrame.aspx?sourcedoc=%7B7C147E05-E17D-409C-AEE5-4245FFBC223B%7D&file=Tasa%20de%20Pol%C3%ADtica%20Monetaria.xlsx&action=download",
 ]
+HONDURAS_TPM_PDF_URL = RATE_SOURCE_URLS["Honduras"]
 URUGUAY_COPOM_URL = "https://www.bcu.gub.uy/Politica-Economica-y-Mercados/Paginas/Comite-de-Politica-Monetaria.aspx"
+
+
+def _official_page(urls, timeout=20, native_tls_fallback=False):
+    """Fetch one of several official HTML endpoints and report concise failures."""
+    errors = []
+    for url in urls:
+        try:
+            response = requests.get(url, headers=UA, timeout=timeout)
+            response.raise_for_status()
+            return response.text, url
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            reason = f"HTTP {status}" if status else type(e).__name__
+            errors.append(f"{url.split('/')[2]}: {reason}")
+            # On Windows try the native certificate store, with certificate
+            # checks still enabled, when Requests cannot validate a source.
+            if native_tls_fallback and isinstance(e, requests.exceptions.SSLError):
+                try:
+                    req = urllib.request.Request(url, headers=UA)
+                    with urllib.request.urlopen(req, timeout=timeout) as response:
+                        return response.read().decode("utf-8", errors="replace"), url
+                except Exception as native_error:
+                    errors[-1] += f"; almacén del sistema: {type(native_error).__name__}"
+    raise RuntimeError("fuentes oficiales no disponibles (" + "; ".join(errors) + ")")
+
+
+def parse_honduras_tpm_text(text):
+    """Extract the latest dated TPM row from the BCH's official history table."""
+    months = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5,
+              "junio": 6, "julio": 7, "agosto": 8, "septiembre": 9,
+              "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12}
+    month_re = "|".join(months)
+    lines = [re.sub(r"\s+", " ", line.replace("\xa0", " ")).strip()
+             for line in str(text).splitlines()]
+    latest = None
+    year = None
+    for i, line in enumerate(lines):
+        year_match = re.fullmatch(r"(?:\*\*)?(20\d{2})(?:\*\*)?", line)
+        if year_match:
+            year = int(year_match.group(1))
+            continue
+        date_match = re.search(rf"\b({month_re})\s*,?\s*(\d{{1,2}})\b", line, re.I)
+        if not date_match or year is None:
+            continue
+        value_match = re.search(r"(?<![\d])\d{1,2}[.,]\d{1,2}(?!\d)", line[date_match.end():])
+        # Some PDF extractors place each table cell on a separate line.
+        if not value_match:
+            for next_line in lines[i + 1:i + 7]:
+                if re.fullmatch(r"20\d{2}", next_line) or re.search(rf"\b({month_re})\s*,?\s*\d{{1,2}}\b", next_line, re.I):
+                    break
+                value_match = re.search(r"(?<![\d])\d{1,2}[.,]\d{1,2}(?!\d)", next_line)
+                if value_match:
+                    break
+        if not value_match:
+            continue
+        try:
+            day = dt.date(year, months[date_match.group(1).lower()], int(date_match.group(2)))
+            value = _embi_number(value_match.group(0))
+        except (ValueError, KeyError):
+            continue
+        if value is not None and 0 < value < 50 and (latest is None or day > latest[0]):
+            latest = (day, value)
+    if latest is None:
+        raise ValueError("no se reconocieron filas fecha/tasa en el PDF oficial del BCH")
+    return latest
+
+
+def parse_honduras_tpm_pdf(content):
+    """Read the public BCH PDF without relying on its restricted SharePoint XLSX."""
+    from pypdf import PdfReader
+    text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages)
+    return parse_honduras_tpm_text(text)
 
 
 def official_policy_rates():
@@ -707,10 +798,14 @@ def official_policy_rates():
     except Exception as e:
         log("rate CO", e)
 
-    # Guatemala: comunicados oficiales enumeran decisión, valor y fecha de vigencia.
+    # Guatemala: el listado de noticias funciona aunque falle el índice anual.
     try:
-        url = RATE_SOURCE_URLS["Guatemala"]
-        plain = re.sub(r"<[^>]+>", " ", get(url).text)
+        html, url = _official_page([
+            RATE_SOURCE_URLS["Guatemala"],
+            f"https://www.banguat.gob.gt/page/comunicados-de-prensa-{NOW.year}",
+            f"https://banguat.gob.gt/page/comunicados-de-prensa-{NOW.year}",
+        ])
+        plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", html))
         plain = re.sub(r"\s+", " ", plain)
         m = re.search(r"tasa de interés líder de política monetaria.*?en\s+([\d.,]+)\s*%\s+al\s+miércoles\s+(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+(\d{4})", plain, re.I)
         if m:
@@ -720,14 +815,13 @@ def official_policy_rates():
     except Exception as e:
         log("rate GT", e)
 
-    # Honduras: serie TPM descargable en Excel desde el portal estadístico oficial del BCH.
+    # Honduras: usar la tabla histórica oficial en PDF, ya que el Excel devuelve 401.
     try:
         source_url = RATE_SOURCE_URLS["Honduras"]
-        latest = latest_rate_workbook(HONDURAS_XLSX_URL,
-                                      ("TPM", "TASAPOLITICAMONETARIA", "POLITICAMONETARIA"),
-                                      HONDURAS_XLSX_FALLBACKS, referer=source_url)
-        if latest:
-            save("Honduras", latest[1], latest[0], "BCH · serie oficial TPM", source_url)
+        response = requests.get(HONDURAS_TPM_PDF_URL, headers=UA, timeout=30)
+        response.raise_for_status()
+        latest = parse_honduras_tpm_pdf(response.content)
+        save("Honduras", latest[1], latest[0], "BCH · serie histórica oficial TPM (PDF)", source_url)
     except Exception as e:
         log("rate HN", e)
 
@@ -765,14 +859,21 @@ def official_policy_rates():
     except Exception as e:
         log("rate CR", e)
 
-    # Paraguay: la portada oficial publica la TPM vigente; evita el Excel que devuelve 403.
+    # Paraguay: usar el portal oficial alternativo, ya que la portada raíz responde 403.
     try:
         url = RATE_SOURCE_URLS["Paraguay"]
-        plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", get(url).text))
+        html, url = _official_page([
+            url,
+            "https://www.bcp.gov.py/es/web/institucional/home",
+            "https://www.bcp.gov.py/web/institucional/w/tasa-politica-monetaria-tpm-",
+        ])
+        plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", html))
         plain = re.sub(r"\s+", " ", plain)
         m = re.search(r"Tasa de Pol[ií]tica Monetaria\s*\(TPM\)\s*([\d.,]+)\s*%", plain, re.I)
         if m:
-            save("Paraguay", _embi_number(m.group(1)), NOW.date(), "BCP · TPM vigente (consulta al portal oficial)", url)
+            # The card is a current official value; preserve its source date as
+            # the query date only because the page itself does not date the card.
+            save("Paraguay", _embi_number(m.group(1)), NOW.date(), "BCP · TPM vigente (portal oficial)", url)
         else:
             raise ValueError("el portal oficial no mostró la tarjeta de TPM")
     except Exception as e:
@@ -809,10 +910,12 @@ def official_policy_rates():
         except Exception as e:
             log("rate CL", e)
 
-    # Uruguay: el índice oficial del COPOM da decisión/fecha; la tabla diaria queda como respaldo.
+    # Uruguay: el COPOM ofrece la decisión vigente; el segundo intento usa el
+    # almacén de Windows si Requests rechaza la cadena TLS, siempre con validación.
     try:
         url = URUGUAY_COPOM_URL
-        plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", get(url).text))
+        html, url = _official_page([url], timeout=25, native_tls_fallback=True)
+        plain = html_lib.unescape(re.sub(r"<[^>]+>", " ", html))
         plain = re.sub(r"\s+", " ", plain)
         m = re.search(r"(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|setiembre|septiembre|octubre|noviembre|diciembre)\s+de\s+(\d{4}).{0,350}?(?:Tasa de Política Monetaria|TPM).*?\b(?:en|hasta)\s+([\d.,]+)\s*%", plain, re.I)
         if m:
@@ -821,7 +924,8 @@ def official_policy_rates():
             save("Uruguay", _embi_number(m.group(4)), date, "BCU · decisión del COPOM", URUGUAY_COPOM_URL)
         if "Uruguay" not in rates:
             url = RATE_SOURCE_URLS["Uruguay"]
-            for frame in pd.read_html(io.StringIO(get(url).text)):
+            html, url = _official_page([url], timeout=25, native_tls_fallback=True)
+            for frame in pd.read_html(io.StringIO(html)):
                 columns = [" ".join(map(str, c)) if isinstance(c, tuple) else str(c) for c in frame.columns]
                 rate_col = next((i for i, c in enumerate(columns) if "politica monetaria" in _embi_key(c)), None)
                 if rate_col is None or frame.empty:
@@ -843,8 +947,9 @@ def official_policy_rates():
 
 
 def argentina_dollars():
-    """Cotizaciones argentinas actuales; mercado cada 5 minutos + referencia BCRA."""
+    """Cotizaciones actuales e historia diaria argentina desde 2020, si la fuente la ofrece."""
     quotes = []
+    history = {}
     labels = {"BNA": "Banco Nación", "BLUE": "Blue", "OFICIAL": "Oficial", "CCL": "Contado con liquidación",
               "TARJETA": "Tarjeta", "CRIPTO": "Cripto", "MAYORISTA": "Mayorista", "BOLSA": "MEP", "FUTURO": "Futuro"}
     try:
@@ -870,8 +975,192 @@ def argentina_dollars():
                               "updated": payload.get("fecha"), "source": "BCRA · API oficial", "url": url})
     except Exception as e:
         log("Argentina BCRA FX", e)
+    # El endpoint histórico entrega filas diarias por casa. Se conserva el
+    # precio vendedor (o comprador si la fuente no informa venta) como valor
+    # comparable; no se lo presenta como cotización intradiaria.
+    homes = {"oficial": "Oficial", "blue": "Blue", "bolsa": "MEP",
+             "contadoconliqui": "CCL", "mayorista": "Mayorista",
+             "cripto": "Cripto", "solidario": "Solidario", "turista": "Tarjeta"}
+    cached_history = {}
+    try:
+        cached_history = json.load(open(ARGENTINA_FX_CACHE, encoding="utf-8"))
+    except Exception:
+        pass
+    today = NOW.date().isoformat()
+    if isinstance(cached_history, dict) and cached_history.get("fetched_on") == today:
+        history = cached_history.get("history", {})
+    else:
+        try:
+            payload = get("https://api.argentinadatos.com/v1/cotizaciones/dolares", retries=2).json()
+            if isinstance(payload, list):
+                start = dt.date(2020, 1, 1)
+                grouped = {key: [] for key in homes}
+                for row in payload:
+                    if not isinstance(row, dict):
+                        continue
+                    home = str(row.get("casa", "")).strip().lower()
+                    date = str(row.get("fecha", ""))[:10]
+                    value = num(row.get("venta")) or num(row.get("compra"))
+                    try:
+                        parsed = dt.date.fromisoformat(date)
+                    except ValueError:
+                        continue
+                    if home in grouped and parsed >= start and value is not None and value > 0:
+                        grouped[home].append([date, value])
+                for home, points in grouped.items():
+                    # El servicio puede tener registros repetidos: una sola
+                    # observación por día, ordenada para el selector del gráfico.
+                    by_date = {p[0]: p[1] for p in points}
+                    clean = [[day, by_date[day]] for day in sorted(by_date)]
+                    if clean:
+                        history[home] = {"name": homes[home], "unit": "ARS por USD",
+                                         "series": clean, "source": "ArgentinaDatos / DolarApi"}
+            if history:
+                os.makedirs(os.path.dirname(ARGENTINA_FX_CACHE), exist_ok=True)
+                json.dump({"fetched_on": today, "history": history}, open(ARGENTINA_FX_CACHE, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception as e:
+            log("Argentina FX histórico", e)
+            if isinstance(cached_history, dict):
+                history = cached_history.get("history", {})
     return {"date": NOW.isoformat(timespec="seconds"), "quotes": quotes,
+            "history": history,
             "source_note": "El BCRA publica su referencia cambiaria; MEP, CCL, blue y otros son precios de mercado compilados por un proveedor externo."}
+
+
+def _bcra_monetary_series(variable_id, start="2020-01-01"):
+    """Obtiene una serie histórica de la API pública Estadísticas Monetarias v4."""
+    url = f"https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias/{int(variable_id)}"
+    payload = get(url, retries=2, params={"Desde": start, "Hasta": NOW.date().isoformat(),
+                                         "Limit": 3000, "Offset": 0}).json()
+    points = []
+    for result in payload.get("results", []) if isinstance(payload, dict) else []:
+        for row in result.get("detalle", []) if isinstance(result, dict) else []:
+            date, value = str(row.get("fecha", ""))[:10], num(row.get("valor"))
+            if date and value is not None:
+                points.append([date, value])
+    by_date = {p[0]: p[1] for p in points}
+    return [[day, by_date[day]] for day in sorted(by_date)]
+
+
+def argentina_news():
+    """Titulares sobre Argentina, priorizando Reuters/Bloomberg; no atribuye causalidad."""
+    cache_path = os.path.join(ROOT, "history", "argentina_news.json")
+    today = NOW.date().isoformat()
+    cached = {}
+    try:
+        cached = json.load(open(cache_path, encoding="utf-8"))
+    except Exception:
+        pass
+    if isinstance(cached, dict) and cached.get("fetched_on") == today:
+        return cached.get("articles", [])
+    query = '(Argentina OR Argentine) (economy OR inflation OR peso OR reserves OR bonds OR debt OR markets OR economy OR empresas) (domain:reuters.com OR domain:bloomberg.com)'
+    articles = []
+    try:
+        response = requests.get("https://api.gdeltproject.org/api/v2/doc/doc", headers=UA,
+                                params={"query": query, "mode": "ArtList", "format": "json",
+                                        "timespan": "7d", "maxrecords": 30, "sort": "DateDesc"}, timeout=25)
+        response.raise_for_status()
+        payload = response.json()
+        for item in payload.get("articles", []) if isinstance(payload, dict) else []:
+            title, url = item.get("title"), item.get("url")
+            if not title or not url:
+                continue
+            domain = str(item.get("domain") or "GDELT")
+            if not any(d in domain.lower() for d in ("reuters", "bloomberg")):
+                continue
+            articles.append({"title": re.sub(r"\s+", " ", str(title)).strip(), "url": url,
+                             "source": domain, "date": item.get("seendate")})
+            if len(articles) >= 12:
+                break
+    except Exception as e:
+        log("Argentina news", e)
+    if not articles:
+        # Reutiliza el resumen de Argentina ya consultado por el panel EMBI.
+        fallback = daily_embi_news().get("Argentina")
+        if fallback:
+            articles = [{"title": fallback.get("title"), "url": fallback.get("url"),
+                         "source": fallback.get("source", "GDELT"), "date": fallback.get("date")}]
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    json.dump({"fetched_on": today, "articles": articles}, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False)
+    return articles
+
+
+def argentina_panel():
+    """Macro y mercado argentino: BCRA + cauciones, con acumulación diaria de estas últimas."""
+    definitions = {
+        "reserves": {"id": 1, "name": "Reservas internacionales BCRA", "unit": "millones USD", "source": "BCRA"},
+        "fx_wholesale": {"id": 5, "name": "Tipo de cambio mayorista · Com. A 3500", "unit": "ARS/USD", "source": "BCRA"},
+        "badlar": {"id": 7, "name": "BADLAR privada", "unit": "% TNA", "source": "BCRA"},
+        "inflation_m": {"id": 27, "name": "Inflación mensual", "unit": "% mensual", "source": "BCRA · dato de INDEC"},
+        "inflation_y": {"id": 28, "name": "Inflación interanual", "unit": "% interanual", "source": "BCRA · dato de INDEC"},
+        "cer": {"id": 30, "name": "CER", "unit": "índice", "source": "BCRA"},
+        "tamar": {"id": 44, "name": "TAMAR privada", "unit": "% TNA", "source": "BCRA"},
+    }
+    state = {}
+    try:
+        state = json.load(open(ARGENTINA_PANEL_CACHE, encoding="utf-8"))
+    except Exception:
+        pass
+    if not isinstance(state, dict):
+        state = {}
+    stored = state.get("series", {}) if isinstance(state.get("series", {}), dict) else {}
+    series = {}
+    today = NOW.date().isoformat()
+    market_day = (NOW - dt.timedelta(hours=3)).date().isoformat()
+    cached_bcra = state.get("bcra_fetched_on") == today
+    for key, info in definitions.items():
+        if cached_bcra and key in stored and isinstance(stored[key], dict):
+            series[key] = stored[key]
+            continue
+        try:
+            points = _bcra_monetary_series(info["id"])
+            if points:
+                series[key] = {**info, "series": points}
+        except Exception as e:
+            log("Argentina BCRA", key, e)
+            if key in stored and isinstance(stored[key], dict):
+                series[key] = stored[key]
+    if any(k in series for k in definitions):
+        state["bcra_fetched_on"] = today
+    cauciones = []
+    try:
+        payload = get("https://api.argentinadatos.com/v1/finanzas/cauciones/ars", retries=2).json()
+        history = stored.get("cauciones", {}) if isinstance(stored.get("cauciones", {}), dict) else {}
+        for row in payload if isinstance(payload, list) else []:
+            term = num(row.get("plazo"))
+            value = num(row.get("tasaActual"))
+            if term is None or value is None:
+                continue
+            key = f"caucion_{int(term)}d"
+            points = history.get(key, []) if isinstance(history, dict) else []
+            # Reemplaza el punto del día en cada corrida y deja el dato final
+            # observado al iniciar el día siguiente. La API sólo publica la curva actual.
+            points = [p for p in points if str(p[0])[:10] != market_day]
+            points.append([market_day, value])
+            points = sorted(points, key=lambda p: p[0])[-2200:]
+            history[key] = points
+            cauciones.append({"key": key, "name": f"Caución {int(term)} día" + ("s" if int(term) != 1 else ""),
+                              "unit": "% TNA", "value": value, "date": row.get("fechaOperacion") or market_day,
+                              "updated": row.get("fechaActualizacion"), "source": "IOL vía ArgentinaDatos",
+                              "series": points})
+        stored["cauciones"] = history
+        series["cauciones"] = {"name": "Cauciones ARS", "unit": "% TNA", "series": cauciones,
+                               "source": "IOL vía ArgentinaDatos"}
+    except Exception as e:
+        log("Argentina cauciones", e)
+        history = stored.get("cauciones", {}) if isinstance(stored.get("cauciones", {}), dict) else {}
+        if history:
+            series["cauciones"] = {"name": "Cauciones ARS", "unit": "% TNA", "series": [
+                {"key": key, "name": key.replace("_", " ").title(), "unit": "% TNA", "series": points}
+                for key, points in history.items()]}
+    stored.update({k: v for k, v in series.items() if k != "cauciones"})
+    state["series"] = stored
+    os.makedirs(os.path.dirname(ARGENTINA_PANEL_CACHE), exist_ok=True)
+    json.dump(state, open(ARGENTINA_PANEL_CACHE, "w", encoding="utf-8"), ensure_ascii=False)
+    return {"series": series, "news": argentina_news(),
+            "sources": {"rates": "BCRA · API de Estadísticas Monetarias v4",
+                        "cauciones": "IOL vía ArgentinaDatos · serie diaria acumulada desde la primera ejecución",
+                        "news": "GDELT · titulares enlazados de Reuters/Bloomberg cuando están indexados"}}
 
 
 def daily_movers(data):
@@ -962,7 +1251,7 @@ def embi_rates():
             "Bolivia": "El BCB publica TRe; es una tasa de referencia distinta de una TPM objetivo",
             "Argentina": "No aplica como tasa objetivo: desde abril de 2025 el BCRA dejó de fijar una TPM propia",
             "Chile": "La API oficial requiere BCCH_TOKEN",
-            "Honduras": "El BCH no entregó una descarga XLSX válida de la serie TPM",
+            "Honduras": "No se pudo leer la serie oficial TPM del BCH en PDF",
         }
         note = notes.get(country) if rate is None else None
         if rate is None and note is None:
@@ -976,7 +1265,8 @@ def main():
     old = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
     data = dict(old)
     blocks = {"eur": fx_eur, "treasuries": treasuries, "latam": embi_rates, "merval": merval,
-              "us": us_components, "cedears": byma_cedears, "argentina_dollars": argentina_dollars}
+              "us": us_components, "cedears": byma_cedears, "argentina_dollars": argentina_dollars,
+              "argentina_panel": argentina_panel}
     status = dict(old.get("meta", {}).get("status", {}))
     for k, fn in blocks.items():
         try:
@@ -1004,14 +1294,15 @@ def main():
         status["latam"] = f"EMBI {embi_count}/{len(latam_rows)} · tasas {rate_count}/{len(latam_rows)}"
     data["meta"] = dict(generated=NOW.isoformat(timespec="seconds"), status=status, sources={
         "merval": "Yahoo Finance (.BA) · delay ~15-20 min", "cedears": "BYMA Data público · delay ~20 min",
-        "us": "Yahoo Finance · delay ~15 min · componentes: Wikipedia (proxy de SPY/QQQ)",
+        "us": "Yahoo Finance · delay ~15 min · componentes SPY: Wikipedia S&P 500; Nasdaq-100/QQQ no se consulta",
         "eur": "BCE vía Frankfurter · cierre diario (~16:00 CET)", "treasuries": "US Treasury Par Yield Curve · cierre diario",
         "latam_fx": "Yahoo Finance · delay ~15 min",
         "embi": "BCRD (EMBIG) + Monitor de la Economía Argentina (respaldo) + ArgentinaDatos/Ámbito; fecha por país",
         "embi_news": "GDELT DOC · titulares recientes por país; enlace al medio editorial y uso como contexto, no causalidad confirmada",
         "fx_pairs": "Frankfurter · referencia diaria USD/EUR y EUR/USD; Yahoo Finance ARS=X · cierre diario USD/ARS y ARS/USD",
-        "rates": "Bancos centrales oficiales: BCB Bolivia (TRe, referencia no equivalente a TPM), Banco Central do Brasil, BCH Honduras (serie XLSX oficial), Banxico, BanRep, BCCR, Banguat, BCRD, BCP, BCRP y BCU; BCCh con token BCCH_TOKEN; países dolarizados y Argentina sin TPM propia vigente; sin completar faltantes con mercado",
+        "rates": "Bancos centrales oficiales: BCB Bolivia (TRe, referencia no equivalente a TPM), Banco Central do Brasil, BCH Honduras (PDF oficial), Banxico, BanRep, BCCR, Banguat, BCRD, BCP, BCRP y BCU; BCCh con token BCCH_TOKEN; países dolarizados y Argentina sin TPM propia vigente; sin completar faltantes con mercado",
         "argentina_dollars": "BCRA (referencia Com. 3500) + MonedAPI (mercado; actualización de proveedor cada 5 minutos)",
+        "argentina_panel": "Reservas, mayorista, inflación mensual/anual, BADLAR, TAMAR y CER: BCRA Estadísticas Monetarias v4; cauciones: IOL vía ArgentinaDatos (historia diaria desde la primera ejecución); titulares: GDELT, enlaces editoriales Reuters/Bloomberg cuando estén disponibles",
         "daily_movers": "Yahoo Finance (cotizaciones y titulares; fuente editorial enlazada por activo)"})
     json.dump(data, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     # histórico liviano: 1 fila por día y país con EMBI
@@ -1034,6 +1325,7 @@ def main():
 if __name__ == "__main__":
     requests.packages.urllib3.disable_warnings()
     main()
+
 
 
 
